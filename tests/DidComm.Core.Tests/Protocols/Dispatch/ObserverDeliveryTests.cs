@@ -392,6 +392,19 @@ public sealed class ObserverDeliveryTests
     }
 
     [Fact]
+    public async Task Flush_racing_shutdown_between_check_and_barrier_write_reports_disposal()
+    {
+        var delivery = new ObserverDelivery(new IProtocolObserver[] { new RecordingObserver() }, logger: null, capacity: 4);
+        delivery.OnFlushBarrierAdmission = () => delivery.Dispose();
+
+        var flush = async () => await delivery.FlushAsync(TimeSpan.FromSeconds(5));
+
+        await flush.Should().ThrowAsync<ObjectDisposedException>();
+        await delivery.ShutdownCompletion.WaitAsync(TimeSpan.FromSeconds(5));
+        delivery.GetOutstanding(0).Should().Be((0, 0));
+    }
+
+    [Fact]
     public async Task Disposal_is_idempotent_across_sync_and_async()
     {
         var delivery = new ObserverDelivery(new IProtocolObserver[] { new GatedObserver() }, logger: null);

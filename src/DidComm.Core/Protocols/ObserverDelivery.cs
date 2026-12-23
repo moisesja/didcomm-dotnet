@@ -47,6 +47,10 @@ internal sealed class ObserverDelivery : IDisposable, IAsyncDisposable
         new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int _shutdownStarted;
 
+    /// <summary>Test seam: runs inside a channel's flush gate right after the shutdown check and
+    /// before the reserved-slot barrier write.</summary>
+    internal Action? OnFlushBarrierAdmission { get; set; }
+
     private sealed record WorkItem(InboundMessageSnapshot? Snapshot, TaskCompletionSource? Barrier);
 
     private sealed class ObserverChannel
@@ -241,11 +245,14 @@ internal sealed class ObserverDelivery : IDisposable, IAsyncDisposable
                 lock (observerChannel.Gate)
                 {
                     ThrowIfShutdown();
+                    OnFlushBarrierAdmission?.Invoke();
                     // Observation admission is capped at Capacity while the channel has Capacity+1
-                    // physical slots, and Flush calls are serialized. The barrier therefore fits.
+                    // physical slots, and Flush calls are serialized. Shutdown completes the writer
+                    // under this same gate, so the barrier fits unless shutdown has begun.
                     if (!observerChannel.Channel.Writer.TryWrite(
                             new WorkItem(Snapshot: null, Barrier: barrier)))
                     {
+                        ThrowIfShutdown();
                         throw new InvalidOperationException("Observer flush barrier could not be admitted despite its reserved channel slot.");
                     }
                 }
@@ -301,8 +308,13 @@ internal sealed class ObserverDelivery : IDisposable, IAsyncDisposable
     {
         if (Interlocked.Exchange(ref _shutdownStarted, 1) == 0)
         {
+            // Completing under the channel gate serializes shutdown against FlushAsync's
+            // shutdown check and reserved-slot barrier write.
             foreach (var observerChannel in _channels)
-                observerChannel.Channel.Writer.TryComplete();
+            {
+                lock (observerChannel.Gate)
+                    observerChannel.Channel.Writer.TryComplete();
+            }
 
             try
             {
